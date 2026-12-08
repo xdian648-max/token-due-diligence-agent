@@ -31,6 +31,14 @@ TOKENS = [
     ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "USDC"),
 ]
 
+# Unlisted on CoinGecko (verified 2026-12-08 via coin_by_contract 404)
+# but covered by the onchain endpoints: a real long-tail token found in
+# the trending pools. If it gets listed later, the keyless check below
+# accepts exit 0 as well.
+UNLISTED_TOKEN = (
+    "4it4auVMDWy5Bf4VhvYPhfV4LERvei5sTmyeKm5fj1Ru", "Santa Hat",
+)
+
 SECTIONS = [
     "## 1. Snapshot",
     "## 2. Price history",
@@ -122,8 +130,45 @@ def main():
             print("  FAIL: onchain data missing")
         else:
             print("  OK (%d chars)" % len(out))
+        # Keyed unlisted-token fallback: a token with no CoinGecko
+        # listing must still produce a full sourced memo from the
+        # onchain endpoints.
+        print("== keyed run (unlisted %s) ==" % UNLISTED_TOKEN[1])
+        proc = run_token(UNLISTED_TOKEN[0])
+        out = proc.stdout
+        if proc.returncode != 0:
+            failures.append("keyed unlisted run: exit %d, stderr: %s"
+                            % (proc.returncode, proc.stderr.strip()[:200]))
+            print("  FAIL: exit", proc.returncode, proc.stderr.strip()[:200])
+        elif UNLISTED_TOKEN[1].lower() not in out.lower():
+            failures.append("keyed unlisted run: name missing")
+            print("  FAIL: name missing")
+        elif "Not listed on CoinGecko" not in out:
+            failures.append("keyed unlisted run: unlisted note missing")
+            print("  FAIL: unlisted note missing")
+        elif "reserve" not in out or "Holders:" not in out:
+            failures.append("keyed unlisted run: onchain data missing")
+            print("  FAIL: onchain data missing")
+        elif "Not available without COINGECKO_API_KEY" in out:
+            failures.append("keyed unlisted run: onchain sections gated")
+            print("  FAIL: onchain gated")
+        else:
+            print("  OK (%d chars)" % len(out))
     else:
         print("keyed check skipped (no key configured)")
+    # Keyless unlisted token: must fail cleanly saying the token is not
+    # listed (unless it has been listed since, in which case exit 0 is
+    # also fine — the token is no longer a good unlisted fixture).
+    print("== keyless run (unlisted %s) ==" % UNLISTED_TOKEN[1])
+    proc = run_token(UNLISTED_TOKEN[0], ["--no-key"])
+    if proc.returncode == 2 and "not listed" in proc.stderr.lower():
+        print("  OK (clean exit 2: not listed)")
+    elif proc.returncode == 0:
+        print("  OK (token has since been listed; fixture retired)")
+    else:
+        failures.append("keyless unlisted run: exit %d, stderr: %s"
+                        % (proc.returncode, proc.stderr.strip()[:200]))
+        print("  FAIL: exit", proc.returncode, proc.stderr.strip()[:200])
     if failures:
         print("\n%d FAILURES:" % len(failures))
         for f in failures:

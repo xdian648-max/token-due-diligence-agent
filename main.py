@@ -156,6 +156,8 @@ def build_memo(client, token_input, days):
     address = token_input if looks_like_address(token_input) else None
 
     # -- 1. Resolve the token -------------------------------------------
+    unlisted = False
+    token_attrs = {}
     if address:
         try:
             core = client.coin_by_contract(address)
@@ -163,16 +165,35 @@ def build_memo(client, token_input, days):
                 "Coin by contract address",
                 API_URL.format(path="/coins/solana/contract/" + address),
             ))
+            coin_id = core.get("id")
         except CoinGeckoError as exc:
-            if exc.status == 404:
+            if exc.status != 404:
+                raise
+            if not client.has_key:
                 raise SystemExit(
                     "Token %s is not listed on CoinGecko, so the keyless "
-                    "endpoints cannot cover it. With COINGECKO_API_KEY the "
-                    "onchain endpoints can cover unlisted tokens."
-                    % address
+                    "endpoints cannot cover it. Configure COINGECKO_API_KEY "
+                    "and run again: the onchain endpoints cover unlisted "
+                    "tokens." % address
                 )
-            raise
-        coin_id = core.get("id")
+            # Keyed fallback: build the memo from onchain data only.
+            # This is the long tail the hackathon is about: a token too
+            # new or small to be listed still gets a sourced memo.
+            unlisted = True
+            coin_id = None
+            token = client.onchain_token(address)
+            sources.append((
+                "Onchain token",
+                API_URL.format(
+                    path="/onchain/networks/solana/tokens/" + address),
+            ))
+            token_attrs = (token.get("data") or {}).get("attributes", {}) or {}
+            core = {
+                "name": token_attrs.get("name"),
+                "symbol": token_attrs.get("symbol"),
+                "categories": [],
+                "links": {"homepage": []},
+            }
     else:
         result = client.search(token_input)
         sources.append((
@@ -198,37 +219,78 @@ def build_memo(client, token_input, days):
             address = platforms["solana"]
 
     md = core.get("market_data", {}) or {}
+    if unlisted:
+        # Snapshot figures come from the onchain token record. Supply is
+        # the normalised figure (raw total_supply is in base units).
+        md = {
+            "current_price": {"usd": _to_float(token_attrs.get("price_usd"))},
+            "price_change_percentage_24h": _to_float(
+                (token_attrs.get("price_change_percentage") or {}).get("h24")),
+            "market_cap": {"usd": _to_float(token_attrs.get("market_cap_usd"))},
+            "fully_diluted_valuation": {"usd": _to_float(
+                token_attrs.get("fdv_usd"))},
+            "total_volume": {"usd": _to_float(
+                (token_attrs.get("volume_usd") or {}).get("h24"))},
+            "total_supply": _to_float(
+                token_attrs.get("normalized_total_supply")),
+        }
     name = core.get("name")
     symbol = (core.get("symbol") or "").upper()
     categories = core.get("categories", []) or []
 
     # -- 2. Price history -------------------------------------------------
-    chart = client.market_chart(coin_id, days=days)
-    sources.append((
-        "Market chart (%d days)" % days,
-        API_URL.format(
-            path="/coins/%s/market_chart?vs_currency=usd&days=%d"
-            % (coin_id, days)
-        ),
-    ))
-    stats = chart_stats(chart.get("prices", []))
-
-    # -- 3. Peer comparison ----------------------------------------------
-    cat_name, cat_id = pick_category(categories, client.categories_list())
-    sources.append((
-        "Categories list",
-        API_URL.format(path="/coins/categories/list"),
-    ))
-    peers = []
-    if cat_id:
-        peers = client.markets_by_category(cat_id, per_page=5)
+    if unlisted:
+        # Listed tokens get an hourly market chart; unlisted ones get
+        # daily OHLCV candles from the onchain endpoint instead.
+        stats = None
+        chart_source = API_URL.format(
+            path="/onchain/networks/solana/tokens/%s/ohlcv/day" % address)
+        chart_points_label = "daily candles"
+        try:
+            ohlcv = client.onchain_token_ohlcv(address, timeframe="day",
+                                               limit=days)
+            sources.append(("Onchain OHLCV (day)", chart_source))
+            candles = ((ohlcv.get("data") or {}).get("attributes", {})
+                       .get("ohlcv_list") or [])
+            prices = sorted(
+                [[c[0] * 1000, c[4]] for c in candles
+                 if len(c) > 4 and c[4] is not None])
+            stats = chart_stats(prices)
+        except CoinGeckoError:
+            stats = None
+    else:
+        chart = client.market_chart(coin_id, days=days)
         sources.append((
-            "Top coins in category %r" % cat_name,
+            "Market chart (%d days)" % days,
             API_URL.format(
-                path="/coins/markets?category=%s&order=market_cap_desc"
-                % cat_id
+                path="/coins/%s/market_chart?vs_currency=usd&days=%d"
+                % (coin_id, days)
             ),
         ))
+        stats = chart_stats(chart.get("prices", []))
+        chart_source = API_URL.format(
+            path="/coins/%s/market_chart" % coin_id)
+        chart_points_label = "hourly points"
+
+    # -- 3. Peer comparison ----------------------------------------------
+    # Unlisted tokens have no CoinGecko category, so there is no peer set.
+    cat_name, cat_id = None, None
+    peers = []
+    if not unlisted:
+        cat_name, cat_id = pick_category(categories, client.categories_list())
+        sources.append((
+            "Categories list",
+            API_URL.format(path="/coins/categories/list"),
+        ))
+        if cat_id:
+            peers = client.markets_by_category(cat_id, per_page=5)
+            sources.append((
+                "Top coins in category %r" % cat_name,
+                API_URL.format(
+                    path="/coins/markets?category=%s&order=market_cap_desc"
+                    % cat_id
+                ),
+            ))
 
     # -- 4. Onchain data (needs an API key) -------------------------------
     onchain = {}
@@ -264,6 +326,10 @@ def build_memo(client, token_input, days):
     lines.append("")
     if coin_id:
         lines.append("CoinGecko page: %s" % COIN_PAGE.format(coin_id=coin_id))
+    if unlisted:
+        lines.append("Not listed on CoinGecko — this memo is built from the "
+                     "onchain endpoints only. Price history comes from "
+                     "onchain OHLCV candles and there is no peer comparison.")
     if address:
         lines.append("Solana address: `%s`" % address)
         lines.append("Solscan: %s" % SOLSCAN.format(address=address))
@@ -273,24 +339,27 @@ def build_memo(client, token_input, days):
     # Snapshot
     lines.append("## 1. Snapshot")
     lines.append("")
+    snapshot_source = (COIN_PAGE.format(coin_id=coin_id) if coin_id else
+                       API_URL.format(path="/onchain/networks/solana/tokens/"
+                                      + address))
     price = (md.get("current_price") or {}).get("usd")
     lines.append("- Price: **%s** ([source](%s))"
-                 % (fmt_usd(price), COIN_PAGE.format(coin_id=coin_id)))
+                 % (fmt_usd(price), snapshot_source))
     lines.append("- 24h change: **%s**; 7d change: **%s** ([source](%s))"
                  % (fmt_pct(md.get("price_change_percentage_24h")),
                     fmt_pct(md.get("price_change_percentage_7d")),
-                    COIN_PAGE.format(coin_id=coin_id)))
+                    snapshot_source))
     lines.append("- Market cap: **%s**; FDV: **%s**; 24h volume: **%s** "
                  "([source](%s))"
                  % (fmt_usd((md.get("market_cap") or {}).get("usd")),
                     fmt_usd((md.get("fully_diluted_valuation") or {}).get("usd")),
                     fmt_usd((md.get("total_volume") or {}).get("usd")),
-                    COIN_PAGE.format(coin_id=coin_id)))
+                    snapshot_source))
     lines.append("- Circulating supply: **%s**; total supply: **%s** "
                  "([source](%s))"
                  % (fmt_num(md.get("circulating_supply")),
                     fmt_num(md.get("total_supply")),
-                    COIN_PAGE.format(coin_id=coin_id)))
+                    snapshot_source))
     shown_cats = categories[:8]
     suffix = " (+%d more)" % (len(categories) - 8) if len(categories) > 8 else ""
     lines.append("- Categories: %s%s"
@@ -304,15 +373,14 @@ def build_memo(client, token_input, days):
         lines.append("- Start: %s; end: %s; change: **%s** ([source](%s))"
                      % (fmt_usd(stats["start"]), fmt_usd(stats["end"]),
                         fmt_pct(stats["change_pct"]),
-                        API_URL.format(path="/coins/%s/market_chart" % coin_id)))
+                        chart_source))
         lines.append("- High: %s; low: %s; max drawdown in window: **%s** "
                      "([source](%s))"
                      % (fmt_usd(stats["high"]), fmt_usd(stats["low"]),
                         fmt_pct(stats["max_drawdown_pct"]),
-                        API_URL.format(path="/coins/%s/market_chart" % coin_id)))
-        lines.append("- Based on %d hourly points. [source](%s)" %
-                     (stats["points"],
-                      API_URL.format(path="/coins/%s/market_chart" % coin_id)))
+                        chart_source))
+        lines.append("- Based on %d %s. [source](%s)" %
+                     (stats["points"], chart_points_label, chart_source))
     else:
         lines.append("- Price history not available for this token.")
     lines.append("")
@@ -395,8 +463,12 @@ def build_memo(client, token_input, days):
         lines.append("- Homepage: %s" % (", ".join(
             (core.get("links", {}) or {}).get("homepage") or []) or "n/a"))
     else:
-        lines.append("- Listed on CoinGecko: **yes** (this memo could only "
-                     "be built because the token is listed).")
+        if unlisted:
+            lines.append("- Not listed on CoinGecko: this memo is built "
+                         "from the onchain endpoints instead.")
+        else:
+            lines.append("- Listed on CoinGecko: **yes** (this memo could only "
+                         "be built because the token is listed).")
         lines.append("- Homepage: %s" % (", ".join(
             (core.get("links", {}) or {}).get("homepage") or []) or "n/a"))
         lines.append("- Onchain checks (NSFW flag, GT score, mint/freeze "
