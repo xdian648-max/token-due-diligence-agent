@@ -12,8 +12,14 @@ Checks, for each token:
 
 Uses the keyless public API, so it makes ~4 calls per token with the
 client's built-in pacing (~2s between calls). Total runtime ~1 minute.
+
+Runs main.py with --no-key so the presence of a configured .env key
+cannot mask the keyless checks. When a key is configured, one extra
+run verifies the keyed path populates the onchain sections instead
+of the "Not available" notice.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -37,19 +43,36 @@ SECTIONS = [
 ]
 
 
-def run_token(token):
+def run_token(token, extra_args=None):
     proc = subprocess.run(
-        [sys.executable, "main.py", token, "--days", "7"],
+        [sys.executable, "main.py", token, "--days", "7"]
+        + (extra_args or []),
         capture_output=True, text=True, timeout=300,
     )
     return proc
+
+
+def key_available():
+    if os.environ.get("COINGECKO_API_KEY"):
+        return True
+    try:
+        with open(".env", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("COINGECKO_API_KEY="):
+                    value = line.split("=", 1)[1].strip().strip("\"").strip("'")
+                    if value and value != "YOUR_API_KEY_HERE":
+                        return True
+    except FileNotFoundError:
+        pass
+    return False
 
 
 def main():
     failures = []
     for token, expected_name in TOKENS:
         print("== %s ==" % token)
-        proc = run_token(token)
+        proc = run_token(token, ["--no-key"])
         out = proc.stdout
         if proc.returncode != 0:
             failures.append("%s: exit %d, stderr: %s"
@@ -82,6 +105,25 @@ def main():
             print("  FAIL: onchain gating missing")
             continue
         print("  OK (%d chars)" % len(out))
+    # Keyed path: with a configured key the onchain sections must show
+    # real data instead of the "Not available" notice.
+    if key_available():
+        print("== keyed run (wSOL) ==")
+        proc = run_token(TOKENS[0][0])
+        out = proc.stdout
+        if proc.returncode != 0:
+            failures.append("keyed run: exit %d" % proc.returncode)
+            print("  FAIL: exit", proc.returncode)
+        elif "Not available without COINGECKO_API_KEY" in out:
+            failures.append("keyed run: onchain sections still gated")
+            print("  FAIL: onchain still gated")
+        elif "reserve" not in out or "Holders:" not in out:
+            failures.append("keyed run: onchain data missing")
+            print("  FAIL: onchain data missing")
+        else:
+            print("  OK (%d chars)" % len(out))
+    else:
+        print("keyed check skipped (no key configured)")
     if failures:
         print("\n%d FAILURES:" % len(failures))
         for f in failures:

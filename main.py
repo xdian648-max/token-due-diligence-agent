@@ -41,7 +41,22 @@ def looks_like_address(text):
     return 32 <= len(text) <= 44 and all(c in BASE58 for c in text)
 
 
+def _to_float(value):
+    """Coerce an API number to float. Onchain endpoints return numeric
+    fields as strings (e.g. reserve_in_usd "1234.56"); plain endpoints
+    return real numbers. Returns None for missing/unparseable values."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def fmt_usd(value):
+    value = _to_float(value)
     if value is None:
         return "n/a"
     if value >= 1_000_000_000:
@@ -58,15 +73,25 @@ def fmt_usd(value):
 
 
 def fmt_num(value):
+    value = _to_float(value)
     if value is None:
         return "n/a"
     return "%s" % f"{value:,.0f}"
 
 
 def fmt_pct(value):
+    value = _to_float(value)
     if value is None:
         return "n/a"
     return "%+.2f%%" % value
+
+
+def fmt_share(value):
+    """A share of supply (not a change): no leading + sign."""
+    value = _to_float(value)
+    if value is None:
+        return "n/a"
+    return "%.2f%%" % value
 
 
 def now_utc():
@@ -301,12 +326,14 @@ def build_memo(client, token_input, days):
             lines.append("- No pools returned for this token.")
         for pool in pool_list:
             attr = pool.get("attributes", {})
+            dex = (((pool.get("relationships") or {}).get("dex") or {})
+                   .get("data") or {}).get("id")
             lines.append("- %s on %s: reserve **%s**, 24h volume **%s** "
                          "([pool](%s))"
                          % (attr.get("name"),
-                            attr.get("dex_id") or attr.get("dex"),
+                            dex,
                             fmt_usd(attr.get("reserve_in_usd")),
-                            fmt_usd(attr.get("volume_usd", {}).get("h24")),
+                            fmt_usd((attr.get("volume_usd") or {}).get("h24")),
                             GECKOTERMINAL_POOL.format(
                                 pool=pool.get("id", "").replace("solana_", ""))))
     else:
@@ -319,23 +346,33 @@ def build_memo(client, token_input, days):
     # Holder concentration
     lines.append("## 4. Holder concentration")
     lines.append("")
+    # Onchain info responses wrap the fields one level deeper:
+    # {"data": {"attributes": {...}}}.
     info = onchain.get("info", {})
-    holders_data = info.get("attributes", {}).get("holders") if info else None
+    info_attrs = ((info.get("data") or {}).get("attributes", {})
+                  if info else {})
+    holders_data = info_attrs.get("holders")
     if holders_data:
         lines.append("- Holders: **%s** ([source](%s))"
                      % (fmt_num(holders_data.get("count")),
                         API_URL.format(path="/onchain/networks/solana/tokens/"
                                        "%s/info" % address)))
-        lines.append("- Top 10 holders own **%s** of supply"
-                     % fmt_pct(holders_data.get("distribution_percentage", {})
-                               .get("top_10")))
+        lines.append("- Top 10 holders own **%s** of supply ([source](%s))"
+                     % (fmt_share((holders_data.get("distribution_percentage")
+                               or {}).get("top_10")),
+                        API_URL.format(path="/onchain/networks/solana/tokens/"
+                                       "%s/info" % address)))
     elif onchain.get("holders"):
-        top = onchain["holders"].get("data", [])[:5]
+        # top_holders returns one object: data.attributes.holders is a
+        # list of {rank, address, label, amount, percentage, value}.
+        holders_resp = onchain["holders"].get("data") or {}
+        top = holders_resp.get("attributes", {}).get("holders", [])[:5]
         for holder in top:
-            attr = holder.get("attributes", {})
-            lines.append("- %s: %s%% of supply"
-                         % (attr.get("address", "")[:8] + "...",
-                            attr.get("percentage", "n/a")))
+            lines.append("- %s: %s%% of supply ([source](%s))"
+                         % ((holder.get("address", "")[:8] + "..."),
+                            holder.get("percentage", "n/a"),
+                            API_URL.format(path="/onchain/networks/solana/"
+                                           "tokens/%s/top_holders" % address)))
         if not top:
             lines.append("- No holder data returned for this token.")
     else:
@@ -348,10 +385,13 @@ def build_memo(client, token_input, days):
     # Security flags
     lines.append("## 5. Security flags")
     lines.append("")
-    if info:
-        attr = info.get("attributes", {})
+    if info_attrs:
+        attr = info_attrs
         lines.append("- NSFW name/symbol flag: **%s**" % attr.get("is_nsfw", "n/a"))
+        lines.append("- Honeypot flag: **%s**" % attr.get("is_honeypot", "n/a"))
         lines.append("- GeckoTerminal score: **%s**" % attr.get("gt_score", "n/a"))
+        lines.append("- Mint authority: %s" % (attr.get("mint_authority") or "n/a"))
+        lines.append("- Freeze authority: %s" % (attr.get("freeze_authority") or "n/a"))
         lines.append("- Homepage: %s" % (", ".join(
             (core.get("links", {}) or {}).get("homepage") or []) or "n/a"))
     else:
@@ -426,10 +466,14 @@ def main(argv=None):
     parser.add_argument("--out", help="also write the memo to this file")
     parser.add_argument("--api-key", help="CoinGecko API key (or set "
                         "COINGECKO_API_KEY / .env)")
+    parser.add_argument("--no-key", action="store_true",
+                        help="force keyless mode even if a key is configured")
     args = parser.parse_args(argv)
 
-    load_dotenv()
-    api_key = args.api_key or os.environ.get("COINGECKO_API_KEY") or None
+    env_values = load_dotenv()
+    api_key = (None if args.no_key else
+               (args.api_key or os.environ.get("COINGECKO_API_KEY")
+                or env_values.get("COINGECKO_API_KEY") or None))
     if api_key in ("", "YOUR_API_KEY_HERE"):
         api_key = None
     client = CoinGeckoClient(api_key=api_key)
