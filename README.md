@@ -94,6 +94,14 @@ USDC) and checks the memo renders with all sections and a source link
 after every figure. It makes ~12 API calls with pauses, so it takes
 about a minute.
 
+## Screenshots
+
+From a live keyed run on 2026-12-09 (`python3 main.py BONK`, 8 API calls):
+
+![Terminal: one command in, memo out](screenshots/terminal-bonk.png)
+
+![The BONK memo: snapshot, price history, liquidity, holders, security, peers](screenshots/memo-bonk.png)
+
 ## Verified examples
 
 Real memos generated with the Analyst key on 2026-12-09 (all 8 sections
