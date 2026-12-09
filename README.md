@@ -94,10 +94,20 @@ USDC) and checks the memo renders with all sections and a source link
 after every figure. It makes ~12 API calls with pauses, so it takes
 about a minute.
 
-## Screenshots
+## Verified examples
 
-_TODO (Dec 11–12 verification run): add 2–4 screenshots of a real memo
-run here before submission._
+Real memos generated with the Analyst key on 2026-12-09 (all 8 sections
+populated, every figure sourced). Full files in [`examples/`](examples/):
+
+| Token | Price (2026-12-09) | Market cap | Holders | Top-10 share |
+|---|---|---|---|---|
+| Jupiter (JUP) | $0.196751 | $653.09M | 824,825 | 64.70% |
+| Raydium (RAY) | $1.18 | $319.15M | 214,299 | 82.94% |
+| BONK | $0.00000189 | $166.48M | 1,015,310 | 40.74% |
+| Santa Hat (unlisted) | $0.0001021847 | n/a (FDV $101.02K) | 2,857 | 30.08% |
+
+Verified tokens so far: wSOL, BONK, USDC, Santa Hat (unlisted fallback),
+JUP, RAY — each memo renders all 8 sections with source links.
 
 ## What was built from 1 Dec onwards
 
